@@ -23,7 +23,7 @@ _STRUCTURAL_TAGS = {t.lower() for t in """
     TileWidth TileLength TileOffsets TileByteCounts XResolution YResolution ResolutionUnit FillOrder
     SampleFormat ExtraSamples Predictor ColorMap SubfileType OldSubfileType YCbCrPositioning YCbCrSubSampling
     YCbCrCoefficients ReferenceBlackWhite ColorSpace ComponentsConfiguration Thresholding
-    PDFVersion Linearized PageCount Encryption TaggedPDF Language PageMode PageLayout
+    PDFVersion Linearized PageCount Encryption TaggedPDF Language PageMode PageLayout HasXFA
     MPEGAudioVersion AudioLayer AudioBitrate SampleRate ChannelMode MSStereo IntensityStereo
     HandlerDescription PageNumber WhitePoint PrimaryChromaticities TransferFunction
     CopyrightFlag OriginalMedia Emphasis VBRFrames VBRBytes NumberOfChannels Duration
@@ -69,6 +69,8 @@ def classify(family0: str, family1: str, name: str) -> Category:
     group = family0.lower()
     lowered = name.lower()
 
+    if group == "file" and lowered == "comment":
+        return Category.AUTHOR  # a JPEG comment segment: free text, despite ExifTool's File group
     if group in _IGNORED_GROUPS:
         return Category.TECHNICAL
     if group.startswith("icc") or family1.lower().startswith("icc") or lowered in _KEPT_TAGS:

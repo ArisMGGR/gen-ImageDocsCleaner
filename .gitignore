@@ -18,12 +18,19 @@ third_party/
 # Machine-specific shortcut (created by Install.bat)
 *.lnk
 
+# Environment files (e.g. code-signing passwords)
+.env
+.env.*
+!.env.example
+
 # Code-signing certificates and keys
 *.pfx
 *.p12
 *.cer
 *.key
 *.pem
+*.pvk
+*.spc
 
 # Logs
 *.log

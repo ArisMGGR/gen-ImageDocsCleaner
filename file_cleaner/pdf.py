@@ -118,9 +118,14 @@ def _is_markup(annotation) -> bool:
     return isinstance(annotation, pikepdf.Dictionary) and str(annotation.get("/Subtype", "")) in _MARKUP
 
 
+def _stray_markup(pdf: pikepdf.Pdf) -> list:
+    """Markup annotations reachable other than through a page, such as from a tagged PDF's structure tree."""
+    return [d for d in _dictionaries(pdf) if _is_markup(d) and "/Rect" in d]
+
+
 def _find_extras(pdf: pikepdf.Pdf) -> list[str]:
     extras = []
-    if any(_is_markup(a) for page in pdf.pages for a in page.obj.get("/Annots", [])):
+    if any(_is_markup(a) for page in pdf.pages for a in page.obj.get("/Annots", [])) or _stray_markup(pdf):
         extras.append(COMMENTS)
     if any(isinstance(d, pikepdf.Dictionary) and "/EF" in d for d in _dictionaries(pdf)) or \
             any(d.get("/Type") == pikepdf.Name.EmbeddedFile for d in _dictionaries(pdf)):
@@ -140,6 +145,11 @@ def _remove_extras(pdf: pikepdf.Pdf) -> list[str]:
                 del page.obj["/Annots"]
         if "/AF" in page.obj:
             del page.obj["/AF"]
+    # Something else can still point at a removed annotation (a structure tree's OBJR), which would
+    # keep it in the saved file, so empty it as well.
+    for annotation in _stray_markup(pdf):
+        for key in list(annotation.keys()):
+            del annotation[key]
     names = pdf.Root.get("/Names")
     if names is not None and "/EmbeddedFiles" in names:
         del names["/EmbeddedFiles"]
