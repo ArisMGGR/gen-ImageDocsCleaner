@@ -9,8 +9,10 @@ import tempfile
 import threading
 import xml.etree.ElementTree as ET
 import zipfile
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from xml.dom import minidom
+from xml.parsers.expat import ExpatError
 
 from . import engine
 from .models import Category, CleaningError, ScanResult, Tag, check
@@ -43,6 +45,10 @@ _EXTRA_ORDER = (COMMENTS, TRACKED_CHANGES, SPEAKER_NOTES)
 
 _W = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
 _R = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+# Files saved as "Strict Open XML" use these instead.
+_W_STRICT = "http://purl.oclc.org/ooxml/wordprocessingml/main"
+_R_STRICT = "http://purl.oclc.org/ooxml/officeDocument/relationships"
+_WORD_NAMESPACES = (_W, _W_STRICT)
 
 # Parts reached through these relationship types hold comments, the people who wrote them, or notes.
 _EXTRA_RELATIONSHIPS = {
@@ -99,23 +105,35 @@ def _layout(archive: zipfile.ZipFile) -> _Layout:
 
     for rel in rels:
         rel_type = rel.get("Type", "")
-        target = rel.get("Target", "").lstrip("/")
+        target = _resolve("", rel.get("Target", ""))  # root relationships belong to the package itself
         if rel_type.endswith("/core-properties"):
             layout.core = target
-        elif rel_type.endswith("/extended-properties"):
+        elif rel_type.endswith(("/extended-properties", "/extendedProperties")):  # Transitional, Strict
             layout.app = target
-        elif rel_type.endswith("/custom-properties"):
+        elif rel_type.endswith(("/custom-properties", "/customProperties")):
             layout.custom = target
         elif rel_type.endswith("/thumbnail"):
             layout.thumbnails.add(target)
     return layout
 
 
+_DAMAGED = "This file is damaged or password protected."
+
+
 def _open(path: str) -> zipfile.ZipFile:
     try:
         return zipfile.ZipFile(path)
     except (zipfile.BadZipFile, OSError) as error:
-        raise CleaningError("This file is damaged or password protected.") from error
+        raise CleaningError(_DAMAGED) from error
+
+
+@contextmanager
+def _damaged_on_error():
+    """A part that isn't well-formed XML, or a corrupt entry, means the package is damaged."""
+    try:
+        yield
+    except (ET.ParseError, ExpatError, zipfile.BadZipFile, EOFError) as error:
+        raise CleaningError(_DAMAGED) from error
 
 
 def _is_embedded_file(name: str, layout: _Layout) -> bool:
@@ -203,7 +221,7 @@ def _word_marks(archive: zipfile.ZipFile, skip) -> set[str]:
         if root is None:
             continue
         for element in root.iter():
-            if not element.tag.startswith("{" + _W + "}"):
+            if not element.tag.startswith(tuple("{" + w + "}" for w in _WORD_NAMESPACES)):
                 continue
             local = _local(element.tag)
             if local in _REVISION_MARKS:
@@ -223,7 +241,7 @@ def _find_extras(archive: zipfile.ZipFile) -> tuple[dict[str, str], list[str]]:
 
 def scan(path: str, cancel: threading.Event | None = None) -> ScanResult:
     result = ScanResult()
-    with _open(path) as archive:
+    with _damaged_on_error(), _open(path) as archive:
         layout = _layout(archive)
         _read_properties(archive, layout.core, result)
         _read_properties(archive, layout.app, result)
@@ -236,8 +254,7 @@ def scan(path: str, cancel: threading.Event | None = None) -> ScanResult:
         if rels is not None and any(r.get("Type", "").endswith("/attachedTemplate") for r in rels):
             result.tags.append(Tag(Category.OTHER, "Template path", "Attached template location"))
 
-        settings = _read_xml(archive, _SETTINGS)
-        if settings is not None and any(_local(e.tag) == "rsids" for e in settings.iter()):
+        if _has_revision_ids(archive):
             result.tags.append(Tag(Category.OTHER, "Revision IDs", "Editing session identifiers"))
 
         workbook = _read_xml(archive, _WORKBOOK)
@@ -251,6 +268,23 @@ def scan(path: str, cancel: threading.Event | None = None) -> ScanResult:
         result.extras = [e for e in _EXTRA_ORDER if e in extras or e in result.extras]
         _add_warnings(archive, workbook, result)
     return result
+
+
+def _is_revision_id(attribute: str) -> bool:
+    """Word stamps paragraphs, runs and rows with w:rsidR, w:rsidRPr and the like: the same editing session
+    identifiers listed in settings.xml."""
+    return attribute.startswith(tuple("{" + w + "}rsid" for w in _WORD_NAMESPACES))
+
+
+def _has_revision_ids(archive: zipfile.ZipFile) -> bool:
+    for name in archive.namelist():
+        if not _is_word_part(name):
+            continue
+        root = _read_xml(archive, name)
+        if root is not None and any(
+                _local(e.tag) == "rsids" or any(_is_revision_id(a) for a in e.attrib) for e in root.iter()):
+            return True
+    return False
 
 
 def _read_properties(archive: zipfile.ZipFile, part: str | None, result: ScanResult) -> None:
@@ -310,15 +344,15 @@ def _has_hidden_text(archive: zipfile.ZipFile, name: str) -> bool:
     """Body, headers, footers, notes and styles can all hide text. w:val="0" or "false" turns it off."""
     root = _read_xml(archive, name)
     return root is not None and any(
-        e.tag == f"{{{_W}}}vanish" and e.get(f"{{{_W}}}val", "true").lower() not in ("0", "false", "off")
-        for e in root.iter())
+        e.tag == f"{{{w}}}vanish" and e.get(f"{{{w}}}val", "true").lower() not in ("0", "false", "off")
+        for e in root.iter() for w in _WORD_NAMESPACES)
 
 
 # Cleaning
 
 def clean(source: str, target: str, cancel: threading.Event | None = None, extras: bool = False) -> list[str]:
     cleaned = 0
-    with _open(source) as archive, zipfile.ZipFile(target, "x", zipfile.ZIP_DEFLATED) as output:
+    with _damaged_on_error(), _open(source) as archive, zipfile.ZipFile(target, "x", zipfile.ZIP_DEFLATED) as output:
         layout = _layout(archive)
         removal = _plan_removal(archive) if extras else None
         for name in archive.namelist():
@@ -329,14 +363,16 @@ def clean(source: str, target: str, cancel: threading.Event | None = None, extra
             if name == layout.core:
                 content = _EMPTY_CORE
             elif name == layout.app:
-                content = _EMPTY_APP
+                content = _emptied(archive, name, _EMPTY_APP)
             elif name == layout.custom:
-                content = _EMPTY_CUSTOM
+                content = _emptied(archive, name, _EMPTY_CUSTOM)
             elif _is_embedded_file(name, layout):
                 content = _clean_embedded(archive, name, cancel, extras)
                 cleaned += 1
             else:
                 edits = [_EDITS[name]] if name in _EDITS else []
+                if _is_word_part(name):
+                    edits.append(_remove_revision_ids)
                 if removal:
                     edits += removal.edits_for(name)
                 content = _edit_xml(archive.read(name), *edits) if edits else archive.read(name)
@@ -349,6 +385,18 @@ def clean(source: str, target: str, cancel: threading.Event | None = None, extra
     if removal and removal.labels:
         notes.append(f"Removed {_join(removal.labels)}.")
     return notes
+
+
+def _emptied(archive: zipfile.ZipFile, part: str, empty: bytes) -> bytes:
+    """An empty property part in the namespace the original used, so a Strict file stays Strict."""
+    try:
+        root = _read_xml(archive, part)
+    except ET.ParseError:
+        return empty  # replaced anyway, so a damaged part need not stop the clean
+    if root is None or not root.tag.startswith("{"):
+        return empty
+    namespace = root.tag[1:].split("}", 1)[0]
+    return _DECLARATION + b'<Properties xmlns="' + namespace.encode() + b'"/>'
 
 
 def _join(words: list[str]) -> str:
@@ -417,7 +465,7 @@ def _remove_references(document: minidom.Document, ids: set[str]) -> None:
     """Drops elements that pointed at a removed part, such as an Excel sheet's comment drawing or a
     PowerPoint slide's comment list, so the file doesn't refer to something that's gone."""
     for element in list(document.getElementsByTagName("*")):
-        if element.parentNode is None or element.getAttributeNS(_R, "id") not in ids:
+        if element.parentNode is None or not any(element.getAttributeNS(r, "id") in ids for r in (_R, _R_STRICT)):
             continue
         parent = element.parentNode
         _remove(parent if parent.localName == "ext" else element)
@@ -439,8 +487,12 @@ def _accept_revisions(document: minidom.Document) -> None:
             parent = element.parentNode
             if parent.localName == "trPr" and parent.parentNode is not None:
                 _remove(parent.parentNode)  # a deleted table row
+            elif parent.localName == "rPr" and parent.parentNode is not None and \
+                    parent.parentNode.localName == "pPr" and parent.parentNode.parentNode is not None:
+                _remove(element)  # a deleted paragraph break: the paragraph joins the next one
+                _merge_with_next(parent.parentNode.parentNode)
             else:
-                _remove(element)  # deleted text, or the mark on a deleted paragraph break
+                _remove(element)  # deleted text
     for name in ("ins", "moveTo"):
         for element in _elements_in(document, _W, name):
             if element.parentNode is not None:
@@ -449,6 +501,23 @@ def _accept_revisions(document: minidom.Document) -> None:
         for element in _elements_in(document, _W, name):
             if element.parentNode is not None:
                 _remove(element)
+
+
+def _merge_with_next(paragraph: minidom.Element) -> None:
+    """With its paragraph mark deleted, a paragraph's content is combined with the following paragraph,
+    which keeps its own properties (ECMA-376 17.13.5.15)."""
+    following = paragraph.nextSibling
+    while following is not None and following.nodeType != following.ELEMENT_NODE:
+        following = following.nextSibling
+    if paragraph.localName != "p" or following is None or \
+            following.namespaceURI not in _WORD_NAMESPACES or following.localName != "p":
+        return  # last paragraph in its cell or section: nothing to join
+    anchor = next((c for c in following.childNodes
+                   if c.nodeType == c.ELEMENT_NODE and c.localName != "pPr"), None)
+    for child in list(paragraph.childNodes):
+        if not (child.nodeType == child.ELEMENT_NODE and child.localName == "pPr"):
+            following.insertBefore(child, anchor)
+    _remove(paragraph)
 
 
 def _remove_comment_marks(document: minidom.Document) -> None:
@@ -465,7 +534,8 @@ def _remove_comment_marks(document: minidom.Document) -> None:
 
 
 def _elements_in(document: minidom.Document, namespace: str, local_name: str) -> list[minidom.Element]:
-    return list(document.getElementsByTagNameNS(namespace, local_name))
+    namespaces = _WORD_NAMESPACES if namespace == _W else (namespace,)
+    return [e for ns in namespaces for e in document.getElementsByTagNameNS(ns, local_name)]
 
 
 def _edit_xml(data: bytes, *edits) -> bytes:
@@ -494,6 +564,13 @@ def _remove_word_traces(document: minidom.Document) -> None:
     for name in ("attachedTemplate", "rsids"):
         for element in _elements(document, name):
             _remove(element)
+
+
+def _remove_revision_ids(document: minidom.Document) -> None:
+    for element in document.getElementsByTagName("*"):
+        for attribute in list(element.attributes.values()):
+            if attribute.namespaceURI in _WORD_NAMESPACES and attribute.localName.startswith("rsid"):
+                element.removeAttributeNode(attribute)
 
 
 def _remove_saved_path(document: minidom.Document) -> None:
