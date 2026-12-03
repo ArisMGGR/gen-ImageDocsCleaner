@@ -31,6 +31,10 @@ _STRUCTURAL_TAGS = {t.lower() for t in """
 
 _KEPT_TAGS = {"orientation", "rotation", "matrixstructure"}
 
+# Where and how far the camera focused, not a place or a person: "Location" or "Subject" in the name, but
+# shooting data like the exposure time.
+_FOCUS_POINT_TAGS = {"subjectlocation", "focuslocation", "subjectarea", "subjectdistance", "subjectdistancerange"}
+
 # Groups where free-form text shares a group with format fields: PNG text chunks sit beside the image
 # header, and Vorbis comments can use any name. Everything except the listed format fields is text.
 _MIXED_GROUPS = {
@@ -50,8 +54,11 @@ _MIXED_GROUPS = {
     """.split()},
 }
 
+# "Geo" only where a word starts (GeoTiff, geo_lat), not inside one (ImaGEOffset, DynamicRanGEOptimizer).
+# ISOSpeedLatitude is an exposure setting.
 _LOCATION = re.compile(
-    r"GPS|Location|Geo(?!metry)|Latitude|Longitude|Altitude|ISO6709|Coordinates|Sublocation"
+    r"GPS|Location|(?:^geo|(?-i:G[Ee][Oo]))(?!metr)|(?<!ISOSpeed)Latitude|Longitude|Altitude|ISO6709|Coordinates"
+    r"|Sublocation"
     r"|^(City|Country|CountryCode|State|Province|Province-State)$|^Country-", re.I)
 _DEVICE = re.compile(
     r"^(Make|Model|CameraModelName|UniqueCameraModel|LocalizedCameraModel|HostComputer|AndroidModel"
@@ -75,6 +82,8 @@ def classify(family0: str, family1: str, name: str) -> Category:
         return Category.TECHNICAL
     if group.startswith("icc") or family1.lower().startswith("icc") or lowered in _KEPT_TAGS:
         return Category.KEPT
+    if lowered in _FOCUS_POINT_TAGS:
+        return Category.DEVICE if group == "makernotes" else Category.OTHER
     if _LOCATION.search(name):
         return Category.LOCATION
     if lowered in _STRUCTURAL_TAGS:

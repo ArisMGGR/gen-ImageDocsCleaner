@@ -83,7 +83,7 @@ def read_tags(path: str, embedded: bool = False, source: str | None = None,
     args = ["-json", "-G0:1", "-a", "-api", "largefilesupport=1"]
     if embedded:
         args.append("-ee")  # also reads timed GPS tracks recorded by dashcams and action cameras
-    result = _exiftool([*args, path], cancel)
+    result = _exiftool([*args, os.path.abspath(path)], cancel)
     if not result.stdout.strip():
         first_line = result.stderr.splitlines()[0] if result.stderr.strip() else ""
         raise CleaningError(f"Could not read this file's metadata. {first_line}".strip())
@@ -123,7 +123,8 @@ def strip_image(source: str, target: str, cancel: threading.Event | None = None)
     # In a TIFF the main tags sit beside the pixel layout, so "-all=" leaves them. They must be named.
     if Path(source).suffix.lower() in (".tif", ".tiff"):
         args += ["-CommonIFD0=", "-IFD0:DocumentName=", "-IFD0:PageName=", "-IFD0:HostComputer="]
-    args += ["-tagsFromFile", "@", "-exif:Orientation", "-o", target, source]
+    # Absolute, because the argument file reads a line starting with "#", "-" or a space differently.
+    args += ["-tagsFromFile", "@", "-exif:Orientation", "-o", os.path.abspath(target), os.path.abspath(source)]
     return _exiftool(args, cancel).returncode == 0 and os.path.exists(target)
 
 
